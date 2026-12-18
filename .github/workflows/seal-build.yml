@@ -1,0 +1,116 @@
+name: seal-build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+          # Ant build with no pom.xml: setup-java's maven/gradle caches have no key file;
+          # the downloads are cached by the actions/cache step below instead.
+          cache: ''
+      - uses: actions/cache@v4
+        with:
+          path: ~/tomcat-build-libs
+          key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+      - name: Install Ant 1.9.14
+        run: |
+          # archive.apache.org is sometimes slow enough to reset a single long transfer, so resume and retry
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            curl -fsSL -C - --connect-timeout 30 -o "$RUNNER_TEMP/apache-ant-1.9.14-bin.tar.gz" https://archive.apache.org/dist/ant/binaries/apache-ant-1.9.14-bin.tar.gz && break
+            echo "Ant download attempt $attempt failed, retrying"
+            sleep 10
+          done
+          tar xzf "$RUNNER_TEMP/apache-ant-1.9.14-bin.tar.gz" -C "$RUNNER_TEMP"
+          echo "ANT_HOME=$RUNNER_TEMP/apache-ant-1.9.14" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/apache-ant-1.9.14/bin" >> "$GITHUB_PATH"
+      - name: Build embed jars
+        run: |
+          java -version
+          ant -version
+          ant -noinput -Dyear=2020 package embed-jars
+          mkdir -p dist
+          cp output/embed/tomcat-embed-core.jar dist/tomcat-embed-core-9.0.34.jar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tomcat-embed-core
+          path: dist/tomcat-embed-core-9.0.34.jar
+          if-no-files-found: error
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        connector: [nio, nio2, apr]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/tomcat-build-libs
+          key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+      - name: Install JDK 8u242 and Ant 1.10.7
+        run: |
+          curl -fsSL --retry 12 --retry-delay 30 --retry-all-errors --connect-timeout 30 -o "$RUNNER_TEMP/jdk.tgz" https://github.com/AdoptOpenJDK/openjdk8-binaries/releases/download/jdk8u242-b08/OpenJDK8U-jdk_x64_linux_hotspot_8u242b08.tar.gz
+          echo "f39b523c724d0e0047d238eb2bb17a9565a60574cf651206c867ee5fc000ab43  $RUNNER_TEMP/jdk.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/jdk.tgz" -C "$RUNNER_TEMP"
+          curl -fsSL --retry 12 --retry-delay 30 --retry-all-errors --connect-timeout 30 -o "$RUNNER_TEMP/ant.tgz" https://archive.apache.org/dist/ant/binaries/apache-ant-1.10.7-bin.tar.gz
+          echo "838ce70c7dbd2b53068ce17b169c0b3fbed5e0ab7be5c707f052418fb6a4a1620f2d4017ceca1379cd25edce3e46d70bb2b5de4e1c5c52e2e1275deec1228084  $RUNNER_TEMP/ant.tgz" | sha512sum -c -
+          tar xzf "$RUNNER_TEMP/ant.tgz" -C "$RUNNER_TEMP"
+          echo "JAVA_HOME=$RUNNER_TEMP/jdk8u242-b08" >> "$GITHUB_ENV"
+          echo "ANT_HOME=$RUNNER_TEMP/apache-ant-1.10.7" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/jdk8u242-b08/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/apache-ant-1.10.7/bin" >> "$GITHUB_PATH"
+      - name: Build OpenSSL 1.1.1w
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libapr1-dev build-essential
+          curl -fsSL --retry 12 --retry-delay 30 --retry-all-errors --connect-timeout 30 -o "$RUNNER_TEMP/openssl.tgz" https://github.com/openssl/openssl/releases/download/OpenSSL_1_1_1w/openssl-1.1.1w.tar.gz
+          echo "cf3098950cb4d853ad95c0841f1f9c6d3dc102dccfcacd521d93925208b76ac8  $RUNNER_TEMP/openssl.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/openssl.tgz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/openssl-1.1.1w"
+          ./config --prefix="$RUNNER_TEMP/openssl" --openssldir="$RUNNER_TEMP/openssl/ssl" shared -Wl,-rpath,"$RUNNER_TEMP/openssl/lib" > /dev/null
+          make -j"$(nproc)" > /dev/null 2>&1
+          make install_sw install_ssldirs > /dev/null 2>&1
+          "$RUNNER_TEMP/openssl/bin/openssl" version
+      - name: Build tomcat-native 1.2.23
+        run: |
+          curl -fsSL --retry 12 --retry-delay 30 --retry-all-errors --connect-timeout 30 -o "$RUNNER_TEMP/tcn.tgz" https://archive.apache.org/dist/tomcat/tomcat-connectors/native/1.2.23/source/tomcat-native-1.2.23-src.tar.gz
+          echo "89a0363961d322a87f4e752f4727f54f28ac6e4ad10fa21b6b7390c62b041d4068672d95495d9233c1cad7d6c1dc3c85fbd0186894085b3b94e476876af160ee  $RUNNER_TEMP/tcn.tgz" | sha512sum -c -
+          tar xzf "$RUNNER_TEMP/tcn.tgz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/tomcat-native-1.2.23-src/native"
+          ./configure --with-apr=/usr/bin/apr-1-config --with-java-home="$JAVA_HOME" --with-ssl="$RUNNER_TEMP/openssl" --prefix="$RUNNER_TEMP/tomcat-native-build" LDFLAGS="-Wl,-rpath,$RUNNER_TEMP/openssl/lib" > /dev/null
+          make -j"$(nproc)" > /dev/null
+          make install > /dev/null
+          ls -l "$RUNNER_TEMP/tomcat-native-build/lib"
+      - name: Configure the ${{ matrix.connector }} suite
+        run: |
+          cp build.properties.default build.properties
+          echo >> build.properties
+          echo "test.threads=4" >> build.properties
+          echo "test.relaxTiming=true" >> build.properties
+          echo "test.excludePerformance=true" >> build.properties
+          echo "test.openssl.path=/dev/null/openssl" >> build.properties
+          echo "test.apr.loc=$RUNNER_TEMP/tomcat-native-build/lib" >> build.properties
+          echo "execute.test.nio=${{ matrix.connector == 'nio' }}" >> build.properties
+          echo "execute.test.nio2=${{ matrix.connector == 'nio2' }}" >> build.properties
+          echo "execute.test.apr=${{ matrix.connector == 'apr' }}" >> build.properties
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/tomcat-native-build/lib" >> "$GITHUB_ENV"
+          PATH="$RUNNER_TEMP/openssl/bin:$PATH" bash ./.travis/makeTestCerts.sh
+      - name: Test (${{ matrix.connector }})
+        run: |
+          java -version
+          ant -version
+          ant -q clean
+          ./.travis/antTest.sh
+      - name: Tail of ant-test.log
+        if: failure()
+        run: tail -n 5000 ant-test.log
